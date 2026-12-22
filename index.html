@@ -100,27 +100,162 @@
   try { S.best = parseInt(localStorage.getItem("sb_best") || "0", 10) || 0; } catch (e) {}
 
   // ------------------------------------------------------------------- audio
-  var actx = null, soundOn = true;
-  function audio() {
-    if (!actx) {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
-      actx = new AC();
+  // a small original sound engine: a soft plucked-arpeggio bed (the character of
+  // the clips' music) plus short synthesised hits. everything is generated, so
+  // there are no audio files and nothing borrowed.
+  var STEP = 0.085;                      // 16th notes at ~176 bpm
+  var NOTE = { A5: 880.0, C6: 1046.5, D6: 1174.7, E6: 1318.5, G6: 1568.0, A6: 1760.0, E5: 659.3, G5: 784.0, C5: 523.3 };
+  var SEQ_A = [['C6', 1.0], ['E6', .62], ['G6', .85], ['E6', .58], ['D6', .95], ['G6', .6], ['E6', .8], ['D6', .55],
+               ['C6', .95], ['E6', .6], ['G6', .8], ['E6', .55], ['D6', .9], ['G6', .6], ['E6', .75], ['C6', .5]];
+  var SEQ_B = [['A5', 1.0], ['C6', .62], ['E6', .85], ['C6', .58], ['G5', .95], ['D6', .6], ['C6', .8], ['A5', .55],
+               ['A5', .95], ['C6', .6], ['E6', .8], ['C6', .55], ['G5', .9], ['D6', .6], ['E6', .75], ['A5', .5]];
+
+  var A = { ctx: null, master: null, musicBus: null, sfxBus: null, timer: null, step: 0, nextT: 0, on: true };
+  var noiseCache = null;
+
+  function noiseBuffer(ctx) {
+    if (noiseCache && noiseCache.sampleRate === ctx.sampleRate) return noiseCache;
+    var len = Math.floor(ctx.sampleRate * 0.5);
+    var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    noiseCache = buf;
+    return buf;
+  }
+
+  function buildGraph(ctx, dest) {
+    var master = ctx.createGain();
+    master.gain.value = A.on ? 1.0 : 0.0;
+    var comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -16; comp.knee.value = 24; comp.ratio.value = 3.2;
+    comp.attack.value = 0.004; comp.release.value = 0.18;
+    master.connect(comp); comp.connect(dest);
+    var music = ctx.createGain(); music.gain.value = 0.78; music.connect(master);
+    var sfx = ctx.createGain(); sfx.gain.value = 1.0; sfx.connect(master);
+    return { master: master, music: music, sfx: sfx };
+  }
+
+  function tone(ctx, dest, t, freq, dur, type, vol, glideTo, lp) {
+    var o = ctx.createOscillator(), g = ctx.createGain(), tail = o;
+    o.type = type || "triangle";
+    o.frequency.setValueAtTime(freq, t);
+    if (glideTo) o.frequency.exponentialRampToValueAtTime(glideTo, t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(vol, 0.0002), t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    if (lp) {
+      var f = ctx.createBiquadFilter();
+      f.type = "lowpass"; f.frequency.value = lp;
+      o.connect(f); tail = f;
     }
-    if (actx.state === "suspended") actx.resume();
-    return actx;
+    tail.connect(g); g.connect(dest);
+    o.start(t); o.stop(t + dur + 0.03);
   }
-  function blip(freq, dur, type, vol) {
-    if (!soundOn) return;
-    var a = audio(); if (!a) return;
-    var o = a.createOscillator(), g = a.createGain();
-    o.type = type || "square";
-    o.frequency.setValueAtTime(freq, a.currentTime);
-    g.gain.setValueAtTime(vol || 0.05, a.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0008, a.currentTime + dur);
-    o.connect(g); g.connect(a.destination);
-    o.start(); o.stop(a.currentTime + dur);
+
+  function noiseHit(ctx, dest, t, dur, vol, freq, q) {
+    var src = ctx.createBufferSource(); src.buffer = noiseBuffer(ctx);
+    var f = ctx.createBiquadFilter();
+    f.type = "bandpass"; f.frequency.value = freq; f.Q.value = q || 1.1;
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f); f.connect(g); g.connect(dest);
+    src.start(t); src.stop(t + dur + 0.02);
   }
+
+  function scheduleStep(ctx, bus, t, i) {
+    var bar = Math.floor(i / 16) % 2;
+    var seq = bar ? SEQ_B : SEQ_A;
+    var k = i % 16;
+    var note = seq[k];
+    if (note && note[0]) {
+      tone(ctx, bus, t, NOTE[note[0]], 0.22, "triangle", 0.62 * note[1], null, 5200);
+      tone(ctx, bus, t, NOTE[note[0]] * 2.005, 0.11, "sine", 0.20 * note[1], null, 8000);
+    }
+    if (k === 0 || k === 8) {                      // soft kick
+      tone(ctx, bus, t, 120, 0.17, "sine", 0.95, 48);
+    }
+    if (k === 6 || k === 14) {                     // light snare-ish tick
+      noiseHit(ctx, bus, t, 0.07, 0.16, 1900, 0.9);
+    }
+    if (k % 2 === 1) {                             // hats
+      noiseHit(ctx, bus, t, 0.026, 0.07, 7000, 0.7);
+    }
+    if (k === 0) tone(ctx, bus, t, 130.8, 0.55, "sine", 0.55, null, 400);   // bass root
+    if (k === 8) tone(ctx, bus, t, 98.0, 0.55, "sine", 0.50, null, 400);
+  }
+
+  function startMusic() {
+    if (!A.ctx || A.timer) return;
+    A.step = 0;
+    A.nextT = A.ctx.currentTime + 0.08;
+    A.timer = setInterval(function () {
+      if (!A.ctx) return;
+      while (A.nextT < A.ctx.currentTime + 0.25) {
+        scheduleStep(A.ctx, A.musicBus, A.nextT, A.step++);
+        A.nextT += STEP;
+      }
+    }, 40);
+  }
+
+  // must be called from inside a user gesture
+  function initAudio() {
+    if (A.ctx) {
+      if (A.ctx.state === "suspended") A.ctx.resume();
+      return A.ctx;
+    }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    A.ctx = new AC();
+    var g = buildGraph(A.ctx, A.ctx.destination);
+    A.master = g.master; A.musicBus = g.music; A.sfxBus = g.sfx;
+    if (A.ctx.state === "suspended") A.ctx.resume();
+    startMusic();
+    return A.ctx;
+  }
+
+  var lastSfx = 0, sfxBurst = 0;
+  function sfx(fn, gap) {
+    if (!A.on || !A.ctx || A.ctx.state !== "running") return;
+    var now = A.ctx.currentTime;
+    if (now - lastSfx < (gap || 0.012)) return;     // keep dense hits from clipping
+    if (now - sfxBurst > 0.1) sfxBurst = now, sfxCount = 0;
+    if (++sfxCount > 14) return;
+    lastSfx = now;
+    fn(A.ctx, A.sfxBus, now + 0.001);
+  }
+  var sfxCount = 0;
+
+  function sfxBrickAt(ctx, bus, t) {
+    var p = 700 + Math.random() * 900;
+    noiseHit(ctx, bus, t, 0.05, 0.42, 2200 + Math.random() * 1400, 1.0);
+    tone(ctx, bus, t, p, 0.08, "square", 0.45, p * 0.7);
+  }
+  function sfxBrick() { sfx(sfxBrickAt, 0.008); }
+  function sfxPaddleAt(ctx, bus, t) {
+    tone(ctx, bus, t, 210, 0.10, "sine", 0.75, 120);
+    noiseHit(ctx, bus, t, 0.03, 0.18, 1200, 0.8);
+  }
+  function sfxPaddle() { sfx(sfxPaddleAt); }
+  function sfxWallAt(ctx, bus, t) { noiseHit(ctx, bus, t, 0.025, 0.14, 900, 0.9); }
+  function sfxWall() { sfx(sfxWallAt); }
+  function sfxBonusAt(ctx, bus, t) {
+    tone(ctx, bus, t, 320, 0.34, "sawtooth", 0.30, 1900, 4200);
+    tone(ctx, bus, t + 0.06, 640, 0.30, "triangle", 0.28, 2600);
+    noiseHit(ctx, bus, t, 0.22, 0.22, 5200, 0.6);
+    for (var i = 0; i < 4; i++) tone(ctx, bus, t + 0.10 + i * 0.055, 1200 * (1 + i * 0.28), 0.13, "sine", 0.16);
+  }
+  function sfxBonus() { sfx(sfxBonusAt); }
+  function sfxLaunchAt(ctx, bus, t) { tone(ctx, bus, t, 420, 0.12, "triangle", 0.38, 780); }
+  function sfxLaunch() { sfx(sfxLaunchAt); }
+  function sfxLifeAt(ctx, bus, t) { tone(ctx, bus, t, 300, 0.30, "triangle", 0.38, 120); }
+  function sfxLife() { sfx(sfxLifeAt); }
+  function sfxLevelAt(ctx, bus, t) {
+    tone(ctx, bus, t, 660, 0.13, "triangle", 0.38);
+    tone(ctx, bus, t + 0.11, 880, 0.16, "triangle", 0.36);
+    tone(ctx, bus, t + 0.22, 1320, 0.20, "triangle", 0.30);
+  }
+  function sfxLevel() { sfx(sfxLevelAt); }
 
   // ------------------------------------------------------------------- build
   function idx(c, r) { return r * COLS + c; }
@@ -252,7 +387,7 @@
     b.vx = Math.cos(ang) * sp;
     b.vy = Math.sin(ang) * sp;
     S.mode = "playing";
-    blip(520, 0.07, "square", 0.05);
+    sfxLaunch();
   }
 
   // ------------------------------------------------------------------ bricks
@@ -281,8 +416,7 @@
       for (var i = 0; i < 6; i++) releaseBall("#ffffff", bx, by);
       burst(bx, by, "#f6dd75", 16);
       S.shake = 6;
-      blip(180, 0.16, "sawtooth", 0.07);
-      blip(720, 0.1, "triangle", 0.05);
+      sfxBonus();
       return true;
     }
     return false;
@@ -365,10 +499,10 @@
           breakCell(c, r, b.color);
           if (t === BRICK) {
             burst(b.x, b.y, "#ffffff", 3);
-            blip(300 + Math.random() * 500, 0.045, "square", 0.035);
+            sfxBrick();
           }
         } else {
-          blip(160 + Math.random() * 60, 0.03, "sine", 0.025);
+          sfxWall();
         }
         return;
       }
@@ -388,7 +522,7 @@
     b.vy = -Math.cos(ang) * sp;
     b.y = py - b.r - 0.5;
     burst(b.x, py, "#ff8a5c", 3);
-    blip(240, 0.05, "square", 0.04);
+    sfxPaddle();
   }
 
   // ------------------------------------------------------------------ update
@@ -460,12 +594,12 @@
       S.mode = "gameover";
       S.best = Math.max(S.best, S.score);
       try { localStorage.setItem("sb_best", String(S.best)); } catch (e) {}
-      blip(120, 0.4, "sawtooth", 0.06);
+      sfxLife();
     } else {
       S.mode = "ready";
       S.paddleTarget = W / 2;
       newBallOnPaddle();
-      blip(180, 0.18, "triangle", 0.05);
+      sfxLife();
     }
   }
 
@@ -473,8 +607,7 @@
     S.level++;
     S.score += 250;
     buildLevel(S.level);
-    blip(660, 0.12, "triangle", 0.05);
-    setTimeout(function () { blip(880, 0.14, "triangle", 0.05); }, 110);
+    sfxLevel();
   }
 
   // ------------------------------------------------------------------ render
@@ -605,7 +738,7 @@
   }
 
   function primary(e) {
-    audio();
+    initAudio();
     if (S.mode === "ready") { launch(); return; }
     if (S.mode === "gameover") { S.score = 0; S.lives = 3; S.level = 0; buildLevel(0); return; }
     if (S.mode === "paused") { S.mode = "playing"; return; }
@@ -658,7 +791,39 @@
   requestAnimationFrame(frame);
 
   // exposed for automated checks
-  window.__bricks = { state: S, buildLevel: buildLevel, launch: launch, grid: grid };
+  function wavBase64(buf) {
+    var n = buf.length, sr = buf.sampleRate, out = new ArrayBuffer(44 + n * 2);
+    var v = new DataView(out), o = 0;
+    function str(x) { for (var i = 0; i < x.length; i++) v.setUint8(o++, x.charCodeAt(i)); }
+    function u32(x) { v.setUint32(o, x, true); o += 4; }
+    function u16(x) { v.setUint16(o, x, true); o += 2; }
+    str("RIFF"); u32(36 + n * 2); str("WAVEfmt "); u32(16); u16(1); u16(1);
+    u32(sr); u32(sr * 2); u16(2); u16(16); str("data"); u32(n * 2);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < n; i++) {
+      var x = Math.max(-1, Math.min(1, d[i]));
+      v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true); o += 2;
+    }
+    var bytes = new Uint8Array(out), bin = "";
+    for (var j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
+    return btoa(bin);
+  }
+  window.__bricks = {
+    state: S, buildLevel: buildLevel, launch: launch, grid: grid, audio: A,
+    renderTest: async function (sec) {
+      var oc = new OfflineAudioContext(1, Math.floor(44100 * sec), 44100);
+      var g = buildGraph(oc, oc.destination);
+      var i = 0;
+      for (var t = 0.02; t < sec - 0.6; t += STEP) scheduleStep(oc, g.music, t, i++);
+      sfxBrickAt(oc, g.sfx, 0.30);
+      sfxBrickAt(oc, g.sfx, 0.34);
+      sfxPaddleAt(oc, g.sfx, 0.60);
+      sfxBonusAt(oc, g.sfx, 0.90);
+      sfxLevelAt(oc, g.sfx, 1.40);
+      var buf = await oc.startRendering();
+      return wavBase64(buf);
+    }
+  };
 })();
 </script>
 </body>
