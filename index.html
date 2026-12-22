@@ -42,7 +42,7 @@
   "use strict";
 
   // ---------------------------------------------------------------- geometry
-  var BUILD = "v3";
+  var BUILD = "v4";
   var W = 540, H = 960;
   var WALL_X = 14, WALL_Y = 82, CELL = 8;
   var COLS = 64, ROWS = 65;              // 512 x 520 brick grid
@@ -111,22 +111,15 @@
   try { S.best = parseInt(localStorage.getItem("sb_best") || "0", 10) || 0; } catch (e) {}
 
   // ------------------------------------------------------------------- audio
-  // a small original sound engine: a soft plucked-arpeggio bed (the character of
-  // the clips' music) plus short synthesised hits. everything is generated, so
-  // there are no audio files and nothing borrowed.
-  var STEP = 0.085;                      // 16th notes at ~176 bpm
-  var NOTE = { A5: 880.0, C6: 1046.5, D6: 1174.7, E6: 1318.5, G6: 1568.0, A6: 1760.0, E5: 659.3, G5: 784.0, C5: 523.3 };
-  var SEQ_A = [['C6', 1.0], ['E6', .62], ['G6', .85], ['E6', .58], ['D6', .95], ['G6', .6], ['E6', .8], ['D6', .55],
-               ['C6', .95], ['E6', .6], ['G6', .8], ['E6', .55], ['D6', .9], ['G6', .6], ['E6', .75], ['C6', .5]];
-  var SEQ_B = [['A5', 1.0], ['C6', .62], ['E6', .85], ['C6', .58], ['G5', .95], ['D6', .6], ['C6', .8], ['A5', .55],
-               ['A5', .95], ['C6', .6], ['E6', .8], ['C6', .55], ['G5', .9], ['D6', .6], ['E6', .75], ['A5', .5]];
-
-  var A = { ctx: null, master: null, musicBus: null, sfxBus: null, timer: null, step: 0, nextT: 0, on: true };
+  // No music: the reference clips carry the game's own hits and nothing else.
+  // Measured from an isolated brick hit in the clip: a click at ~1 kHz, attack
+  // under 2 ms, down to 10% in ~15 ms, a third of its energy above 2.5 kHz.
+  var A = { ctx: null, master: null, sfxBus: null, on: true };
   var noiseCache = null;
 
   function noiseBuffer(ctx) {
     if (noiseCache && noiseCache.sampleRate === ctx.sampleRate) return noiseCache;
-    var len = Math.floor(ctx.sampleRate * 0.5);
+    var len = Math.floor(ctx.sampleRate * 0.4);
     var buf = ctx.createBuffer(1, len, ctx.sampleRate);
     var d = buf.getChannelData(0);
     for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
@@ -136,10 +129,10 @@
 
   function buildGraph(ctx, dest) {
     var master = ctx.createGain();
-    master.gain.value = A.on ? 1.02 : 0.0;
+    master.gain.value = A.on ? 1.0 : 0.0;
     var comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -11; comp.knee.value = 22; comp.ratio.value = 2.6;
-    comp.attack.value = 0.004; comp.release.value = 0.18;
+    comp.threshold.value = -12; comp.knee.value = 20; comp.ratio.value = 2.4;
+    comp.attack.value = 0.003; comp.release.value = 0.15;
     // soft limiter: keeps dense cascades loud without a single sample clipping
     var lim = ctx.createWaveShaper();
     var curve = new Float32Array(1024);
@@ -149,9 +142,8 @@
     }
     lim.curve = curve;
     master.connect(comp); comp.connect(lim); lim.connect(dest);
-    var music = ctx.createGain(); music.gain.value = 0.88; music.connect(master);
     var sfx = ctx.createGain(); sfx.gain.value = 1.0; sfx.connect(master);
-    return { master: master, music: music, sfx: sfx };
+    return { master: master, sfx: sfx };
   }
 
   function tone(ctx, dest, t, freq, dur, type, vol, glideTo, lp) {
@@ -171,6 +163,18 @@
     o.start(t); o.stop(t + dur + 0.03);
   }
 
+  // a fast click: 1.5 ms attack, exponential tail
+  function click(ctx, dest, t, freq, dur, vol, type) {
+    var o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(vol, 0.0002), t + 0.0015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(dest);
+    o.start(t); o.stop(t + dur + 0.02);
+  }
+
   function noiseHit(ctx, dest, t, dur, vol, freq, q) {
     var src = ctx.createBufferSource(); src.buffer = noiseBuffer(ctx);
     var f = ctx.createBiquadFilter();
@@ -180,43 +184,6 @@
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     src.connect(f); f.connect(g); g.connect(dest);
     src.start(t); src.stop(t + dur + 0.02);
-  }
-
-  function scheduleStep(ctx, bus, t, i) {
-    var bar = Math.floor(i / 16) % 2;
-    var seq = bar ? SEQ_B : SEQ_A;
-    var k = i % 16;
-    var note = seq[k];
-    if (note && note[0]) {
-      tone(ctx, bus, t, NOTE[note[0]], 0.22, "triangle", 0.62 * note[1], null, 5200);
-      tone(ctx, bus, t, NOTE[note[0]] * 2.005, 0.11, "sine", 0.20 * note[1], null, 8000);
-    }
-    if (k === 0 || k === 8) {                      // soft kick
-      tone(ctx, bus, t, 120, 0.17, "sine", 0.95, 48);
-    }
-    if (k === 6 || k === 14) {                     // light snare-ish tick
-      noiseHit(ctx, bus, t, 0.07, 0.16, 1900, 0.9);
-    }
-    if (k % 2 === 1) {                             // hats
-      noiseHit(ctx, bus, t, 0.026, 0.07, 7000, 0.7);
-    }
-    if (k === 0) tone(ctx, bus, t, 130.8, 0.55, "sine", 0.55, null, 400);   // bass root
-    if (k === 8) tone(ctx, bus, t, 98.0, 0.55, "sine", 0.50, null, 400);
-  }
-
-  function startMusic() {
-    if (!A.ctx || A.timer) return;
-    A.step = 0;
-    A.nextT = A.ctx.currentTime + 0.08;
-    A.timer = setInterval(function () {
-      if (!A.ctx) return;
-      var nowT = A.ctx.currentTime;
-      if (A.nextT < nowT - 0.4) A.nextT = nowT + 0.05;   // never burst-catch-up
-      while (A.nextT < nowT + 0.25) {
-        scheduleStep(A.ctx, A.musicBus, A.nextT, A.step++);
-        A.nextT += STEP;
-      }
-    }, 40);
   }
 
   // --- unlocking. iOS and Android only start audio inside a real gesture, and
@@ -244,14 +211,13 @@
         if (!AC) { if (audioHint) { audioHint.textContent = "this browser cannot play sound"; audioHint.style.display = "block"; } return; }
         A.ctx = new AC();
         var g = buildGraph(A.ctx, A.ctx.destination);
-        A.master = g.master; A.musicBus = g.music; A.sfxBus = g.sfx;
+        A.master = g.master; A.sfxBus = g.sfx;
       }
       if (A.ctx.state !== "running" && A.ctx.resume) A.ctx.resume();
       // silent buffer played inside the gesture: the reliable iOS unlock
       var b = A.ctx.createBuffer(1, 1, A.ctx.sampleRate);
       var src = A.ctx.createBufferSource();
       src.buffer = b; src.connect(A.ctx.destination); src.start(0);
-      startMusic();
     } catch (err) {
       if (audioHint) {
         audioHint.textContent = "sound failed to start - tap again";
@@ -275,33 +241,41 @@
   var sfxCount = 0;
 
   function sfxBrickAt(ctx, bus, t) {
-    var p = 700 + Math.random() * 900;
-    noiseHit(ctx, bus, t, 0.05, 0.60, 2200 + Math.random() * 1400, 1.0);
-    tone(ctx, bus, t, p, 0.08, "square", 0.62, p * 0.7);
+    var f = 975 + Math.random() * 60;          // the clip's click sits at ~1 kHz
+    click(ctx, bus, t, f, 0.032, 0.62, "sine");
+    click(ctx, bus, t, f * 2.01, 0.014, 0.18, "sine");
+    noiseHit(ctx, bus, t, 0.009, 0.34, 3600, 0.7);   // the crack on top
+    noiseHit(ctx, bus, t, 0.003, 0.15, 9000, 0.6);
+    click(ctx, bus, t, f, 0.09, 0.10, "sine");        // short body tail, as in the clip
   }
-  function sfxBrick() { sfx(sfxBrickAt, 0.008); }
+  function sfxBrick() { sfx(sfxBrickAt, 0.006); }
+
   function sfxPaddleAt(ctx, bus, t) {
-    tone(ctx, bus, t, 210, 0.10, "sine", 0.75, 120);
-    noiseHit(ctx, bus, t, 0.03, 0.18, 1200, 0.8);
+    tone(ctx, bus, t, 230, 0.07, "sine", 0.34, 150);
+    noiseHit(ctx, bus, t, 0.02, 0.10, 1400, 0.8);
   }
   function sfxPaddle() { sfx(sfxPaddleAt); }
-  function sfxWallAt(ctx, bus, t) { noiseHit(ctx, bus, t, 0.025, 0.14, 900, 0.9); }
+
+  function sfxWallAt(ctx, bus, t) { noiseHit(ctx, bus, t, 0.018, 0.07, 2000, 0.9); }
   function sfxWall() { sfx(sfxWallAt); }
+
   function sfxBonusAt(ctx, bus, t) {
-    tone(ctx, bus, t, 320, 0.34, "sawtooth", 0.30, 1900, 4200);
-    tone(ctx, bus, t + 0.06, 640, 0.30, "triangle", 0.28, 2600);
-    noiseHit(ctx, bus, t, 0.22, 0.22, 5200, 0.6);
-    for (var i = 0; i < 4; i++) tone(ctx, bus, t + 0.10 + i * 0.055, 1200 * (1 + i * 0.28), 0.13, "sine", 0.16);
+    for (var i = 0; i < 6; i++) {
+      click(ctx, bus, t + i * 0.022, 980 * (1 + i * 0.06), 0.06, 0.5, "sine");
+      noiseHit(ctx, bus, t + i * 0.022, 0.010, 0.20, 4200, 0.7);
+    }
   }
   function sfxBonus() { sfx(sfxBonusAt); }
-  function sfxLaunchAt(ctx, bus, t) { tone(ctx, bus, t, 420, 0.12, "triangle", 0.38, 780); }
+
+  function sfxLaunchAt(ctx, bus, t) { click(ctx, bus, t, 520, 0.05, 0.22, "sine"); }
   function sfxLaunch() { sfx(sfxLaunchAt); }
-  function sfxLifeAt(ctx, bus, t) { tone(ctx, bus, t, 300, 0.30, "triangle", 0.38, 120); }
+
+  function sfxLifeAt(ctx, bus, t) { tone(ctx, bus, t, 260, 0.22, "sine", 0.28, 130); }
   function sfxLife() { sfx(sfxLifeAt); }
+
   function sfxLevelAt(ctx, bus, t) {
-    tone(ctx, bus, t, 660, 0.13, "triangle", 0.38);
-    tone(ctx, bus, t + 0.11, 880, 0.16, "triangle", 0.36);
-    tone(ctx, bus, t + 0.22, 1320, 0.20, "triangle", 0.30);
+    click(ctx, bus, t, 880, 0.09, 0.24, "sine");
+    click(ctx, bus, t + 0.10, 1170, 0.12, 0.20, "sine");
   }
   function sfxLevel() { sfx(sfxLevelAt); }
 
@@ -826,7 +800,7 @@
   audioHint = document.getElementById("audiohint");
   function toggleSound() {
     A.on = !A.on;
-    if (A.master) A.master.gain.value = A.on ? 1.02 : 0.0;
+    if (A.master) A.master.gain.value = A.on ? 1.0 : 0.0;
     if (A.on) unlockAudio();
     updateAudioUI();
   }
@@ -882,13 +856,14 @@
     renderTest: async function (sec) {
       var oc = new OfflineAudioContext(1, Math.floor(44100 * sec), 44100);
       var g = buildGraph(oc, oc.destination);
-      var i = 0;
-      for (var t = 0.02; t < sec - 0.6; t += STEP) scheduleStep(oc, g.music, t, i++);
       sfxBrickAt(oc, g.sfx, 0.30);
-      sfxBrickAt(oc, g.sfx, 0.34);
-      sfxPaddleAt(oc, g.sfx, 0.60);
-      sfxBonusAt(oc, g.sfx, 0.90);
-      sfxLevelAt(oc, g.sfx, 1.40);
+      sfxBrickAt(oc, g.sfx, 0.60);
+      sfxBrickAt(oc, g.sfx, 0.90);
+      sfxPaddleAt(oc, g.sfx, 1.20);
+      sfxWallAt(oc, g.sfx, 1.50);
+      sfxBonusAt(oc, g.sfx, 1.80);
+      sfxLevelAt(oc, g.sfx, 2.40);
+      sfxLifeAt(oc, g.sfx, 2.90);
       var buf = await oc.startRendering();
       return wavBase64(buf);
     }
