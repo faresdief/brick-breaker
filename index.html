@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#1b1b1b">
+<meta http-equiv="cache-control" content="no-cache">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Satisfying Bricks</title>
@@ -14,24 +15,34 @@
   #stage { position:relative; }
   canvas { display:block; background:#1b1b1b; border-radius:0; touch-action:none; }
   #sound {
-    position:absolute; bottom:10px; right:10px; width:38px; height:38px;
-    border:0; border-radius:50%; background:rgba(255,255,255,.06); color:#9b9b9b;
-    font-size:16px; line-height:38px; text-align:center; cursor:pointer;
-    -webkit-user-select:none; user-select:none;
+    position:absolute; bottom:10px; right:10px; padding:0 12px; height:32px;
+    border:1px solid rgba(255,255,255,.16); border-radius:16px;
+    background:rgba(255,255,255,.07); color:#cfcfcf; font:600 11px/30px -apple-system,system-ui,sans-serif;
+    letter-spacing:.08em; cursor:pointer; -webkit-user-select:none; user-select:none;
   }
-  #sound:active { background:rgba(255,255,255,.14); }
+  #sound.on { color:#8fe3a8; border-color:rgba(143,227,168,.45); }
+  #sound.pending { color:#ffd166; border-color:rgba(255,209,102,.45); }
+  #sound.off { color:#ff8a8a; border-color:rgba(255,138,138,.45); }
+  #audiohint {
+    position:absolute; left:50%; transform:translateX(-50%); bottom:54px; display:none;
+    padding:9px 16px; border-radius:18px; border:1px solid rgba(255,209,102,.5);
+    background:rgba(0,0,0,.72); color:#ffd166; cursor:pointer;
+    font:600 12px/1.2 -apple-system,system-ui,sans-serif; white-space:nowrap;
+  }
 </style>
 </head>
 <body>
 <div id="stage">
   <canvas id="c" width="540" height="960"></canvas>
-  <button id="sound" aria-label="sound">&#128266;</button>
+  <button id="sound" class="pending" aria-label="sound">SOUND ...</button>
+  <button id="audiohint">TAP TO ENABLE SOUND</button>
 </div>
 <script>
 (function () {
   "use strict";
 
   // ---------------------------------------------------------------- geometry
+  var BUILD = "v3";
   var W = 540, H = 960;
   var WALL_X = 14, WALL_Y = 82, CELL = 8;
   var COLS = 64, ROWS = 65;              // 512 x 520 brick grid
@@ -125,12 +136,20 @@
 
   function buildGraph(ctx, dest) {
     var master = ctx.createGain();
-    master.gain.value = A.on ? 1.0 : 0.0;
+    master.gain.value = A.on ? 1.02 : 0.0;
     var comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -16; comp.knee.value = 24; comp.ratio.value = 3.2;
+    comp.threshold.value = -11; comp.knee.value = 22; comp.ratio.value = 2.6;
     comp.attack.value = 0.004; comp.release.value = 0.18;
-    master.connect(comp); comp.connect(dest);
-    var music = ctx.createGain(); music.gain.value = 0.78; music.connect(master);
+    // soft limiter: keeps dense cascades loud without a single sample clipping
+    var lim = ctx.createWaveShaper();
+    var curve = new Float32Array(1024);
+    for (var i = 0; i < 1024; i++) {
+      var v = (i / 1023) * 2 - 1;
+      curve[i] = 0.92 * Math.tanh(v * 1.9) / Math.tanh(1.9);
+    }
+    lim.curve = curve;
+    master.connect(comp); comp.connect(lim); lim.connect(dest);
+    var music = ctx.createGain(); music.gain.value = 0.88; music.connect(master);
     var sfx = ctx.createGain(); sfx.gain.value = 1.0; sfx.connect(master);
     return { master: master, music: music, sfx: sfx };
   }
@@ -191,27 +210,56 @@
     A.nextT = A.ctx.currentTime + 0.08;
     A.timer = setInterval(function () {
       if (!A.ctx) return;
-      while (A.nextT < A.ctx.currentTime + 0.25) {
+      var nowT = A.ctx.currentTime;
+      if (A.nextT < nowT - 0.4) A.nextT = nowT + 0.05;   // never burst-catch-up
+      while (A.nextT < nowT + 0.25) {
         scheduleStep(A.ctx, A.musicBus, A.nextT, A.step++);
         A.nextT += STEP;
       }
     }, 40);
   }
 
-  // must be called from inside a user gesture
-  function initAudio() {
-    if (A.ctx) {
-      if (A.ctx.state === "suspended") A.ctx.resume();
-      return A.ctx;
+  // --- unlocking. iOS and Android only start audio inside a real gesture, and
+  // the context is suspended again when the page is backgrounded or an in-app
+  // browser takes over, so this runs on every gesture and on every resume.
+  var soundBtn = null, audioHint = null;
+
+  function updateAudioUI() {
+    var running = !!(A.ctx && A.ctx.state === "running");
+    if (soundBtn) {
+      soundBtn.textContent = A.on ? (running ? "SOUND ON" : "SOUND \u2026") : "SOUND OFF";
+      soundBtn.className = A.on ? (running ? "on" : "pending") : "off";
     }
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    A.ctx = new AC();
-    var g = buildGraph(A.ctx, A.ctx.destination);
-    A.master = g.master; A.musicBus = g.music; A.sfxBus = g.sfx;
-    if (A.ctx.state === "suspended") A.ctx.resume();
-    startMusic();
-    return A.ctx;
+    if (audioHint) {
+      if (!A.on) { audioHint.textContent = "SOUND OFF - TAP TO TURN ON"; audioHint.style.display = "block"; }
+      else if (!running) { audioHint.textContent = "TAP TO ENABLE SOUND"; audioHint.style.display = "block"; }
+      else { audioHint.style.display = "none"; }
+    }
+  }
+
+  function unlockAudio() {
+    try {
+      if (!A.ctx) {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) { if (audioHint) { audioHint.textContent = "this browser cannot play sound"; audioHint.style.display = "block"; } return; }
+        A.ctx = new AC();
+        var g = buildGraph(A.ctx, A.ctx.destination);
+        A.master = g.master; A.musicBus = g.music; A.sfxBus = g.sfx;
+      }
+      if (A.ctx.state !== "running" && A.ctx.resume) A.ctx.resume();
+      // silent buffer played inside the gesture: the reliable iOS unlock
+      var b = A.ctx.createBuffer(1, 1, A.ctx.sampleRate);
+      var src = A.ctx.createBufferSource();
+      src.buffer = b; src.connect(A.ctx.destination); src.start(0);
+      startMusic();
+    } catch (err) {
+      if (audioHint) {
+        audioHint.textContent = "sound failed to start - tap again";
+        audioHint.style.display = "block";
+      }
+    }
+    setTimeout(updateAudioUI, 60);
+    setTimeout(updateAudioUI, 500);
   }
 
   var lastSfx = 0, sfxBurst = 0;
@@ -228,8 +276,8 @@
 
   function sfxBrickAt(ctx, bus, t) {
     var p = 700 + Math.random() * 900;
-    noiseHit(ctx, bus, t, 0.05, 0.42, 2200 + Math.random() * 1400, 1.0);
-    tone(ctx, bus, t, p, 0.08, "square", 0.45, p * 0.7);
+    noiseHit(ctx, bus, t, 0.05, 0.60, 2200 + Math.random() * 1400, 1.0);
+    tone(ctx, bus, t, p, 0.08, "square", 0.62, p * 0.7);
   }
   function sfxBrick() { sfx(sfxBrickAt, 0.008); }
   function sfxPaddleAt(ctx, bus, t) {
@@ -657,6 +705,10 @@
       ctx.fillStyle = "rgba(255,255,255,.24)";
       ctx.font = "400 13px -apple-system,system-ui,sans-serif";
       ctx.fillText("move: mouse, finger or arrows", W / 2, 730);
+      var running = !!(A.ctx && A.ctx.state === "running");
+      ctx.fillStyle = !A.on ? "rgba(255,138,138,.85)" : (running ? "rgba(143,227,168,.8)" : "rgba(255,209,102,.9)");
+      ctx.font = "600 13px -apple-system,system-ui,sans-serif";
+      ctx.fillText(!A.on ? "SOUND OFF - TAP THE SOUND BUTTON" : (running ? "SOUND ON" : "TAP TO ENABLE SOUND"), W / 2, 762);
     } else if (S.mode === "paused") {
       ctx.fillStyle = "rgba(0,0,0,.55)";
       ctx.fillRect(0, 0, W, H);
@@ -717,6 +769,10 @@
 
     drawHUD();
     drawOverlay();
+    ctx.fillStyle = "rgba(255,255,255,.16)";
+    ctx.font = "500 10px -apple-system,system-ui,sans-serif";
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    ctx.fillText(BUILD, 16, H - 14);
   }
 
   // -------------------------------------------------------------------- loop
@@ -738,7 +794,7 @@
   }
 
   function primary(e) {
-    initAudio();
+    unlockAudio();
     if (S.mode === "ready") { launch(); return; }
     if (S.mode === "gameover") { S.score = 0; S.lives = 3; S.level = 0; buildLevel(0); return; }
     if (S.mode === "paused") { S.mode = "playing"; return; }
@@ -766,13 +822,26 @@
     if (e.key === "ArrowRight" || e.key === "d") S.keyRight = false;
   });
 
-  var soundBtn = document.getElementById("sound");
+  soundBtn = document.getElementById("sound");
+  audioHint = document.getElementById("audiohint");
   function toggleSound() {
-    soundOn = !soundOn;
-    soundBtn.innerHTML = soundOn ? "&#128266;" : "&#128263;";
-    soundBtn.style.color = soundOn ? "#9b9b9b" : "#4a4a4a";
+    A.on = !A.on;
+    if (A.master) A.master.gain.value = A.on ? 1.02 : 0.0;
+    if (A.on) unlockAudio();
+    updateAudioUI();
   }
   soundBtn.addEventListener("click", function (e) { e.stopPropagation(); toggleSound(); });
+  audioHint.addEventListener("click", function (e) { e.stopPropagation(); unlockAudio(); });
+
+  // every gesture unlocks, not just the canvas: Telegram, Facebook and Safari
+  // in-app browsers all need the context resumed inside a touch
+  ["pointerdown", "touchstart", "touchend", "mousedown", "click", "keydown"].forEach(function (ev) {
+    window.addEventListener(ev, unlockAudio, { passive: true });
+  });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) unlockAudio(); });
+  window.addEventListener("pageshow", unlockAudio);
+  window.addEventListener("focus", unlockAudio);
+  updateAudioUI();
 
   // ------------------------------------------------------------------- scale
   function resize() {
