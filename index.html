@@ -42,7 +42,7 @@
   "use strict";
 
   // ---------------------------------------------------------------- geometry
-  var BUILD = "v4";
+  var BUILD = "v7";
   var W = 540, H = 960;
   var WALL_X = 14, WALL_Y = 82, CELL = 8;
   var COLS = 64, ROWS = 65;              // 512 x 520 brick grid
@@ -91,10 +91,11 @@
     mode: "ready",        // ready | playing | paused | levelup | gameover
     score: 0,
     best: 0,
-    lives: 3,
+    lives: 10,
     level: 0,
     balls: [],
     particles: [],
+    pickups: [],
     paddleX: W / 2,
     paddleTarget: W / 2,
     keyLeft: false,
@@ -382,6 +383,7 @@
 
     S.balls.length = 0;
     S.particles.length = 0;
+    S.pickups.length = 0;
     S.broken = 0;
     S.nextExtra = 4;
     S.paddleTarget = W / 2;
@@ -421,6 +423,7 @@
       S.score += 10;
       S.bricksLeft--;
       S.broken++;
+      if (S.pickups.length < 8 && Math.random() < 0.035) dropPickup(WALL_X + c * CELL + CELL / 2, WALL_Y + r * CELL + CELL / 2);
       S.nextExtra--;
       if (S.nextExtra <= 0) {
         S.nextExtra = 3 + Math.floor(Math.random() * 4);
@@ -454,9 +457,19 @@
     S.balls.push({
       x: px, y: py,
       vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp,
-      r: BALL_R, color: BALL_COLORS[S.balls.length % BALL_COLORS.length], onPaddle: false, still: 0
+      r: BALL_R, color: BALL_COLORS[S.balls.length % BALL_COLORS.length], onPaddle: false, still: 0,
+      hx: px, hy: py, ht: 0, stuck: 0
     });
     burst(px, py, "#ffffff", 4);
+  }
+
+  function dropPickup(x, y) {
+    var minus = Math.random() < 0.34;
+    S.pickups.push({
+      x: x, y: y, r: 11, vy: 150,
+      type: minus ? "minus" : "plus",
+      color: minus ? "#f28a7a" : (Math.random() < 0.5 ? "#8ddc4a" : "#4fd8e8")
+    });
   }
 
   function burst(x, y, color, n) {
@@ -503,6 +516,39 @@
       if (Math.abs(b.vx) < 18) b.vx += (Math.random() < 0.5 ? -18 : 18);
     }
     return true;
+  }
+
+  function cellSolid(px, py) {
+    var c = Math.floor((px - WALL_X) / CELL), r = Math.floor((py - WALL_Y) / CELL);
+    if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+    return grid[idx(c, r)] !== EMPTY;
+  }
+
+  function freeDist(x, y, ang, maxD) {
+    var dx = Math.cos(ang), dy = Math.sin(ang);
+    for (var d = 5; d <= maxD; d += 4) {
+      if (cellSolid(x + dx * d, y + dy * d)) return d - 4;
+    }
+    return maxD;
+  }
+
+  // a ball wedged in a pocket gets a clean kick out along the most open
+  // direction. no teleporting: same position, a new heading, full speed.
+  function escapeBall(b) {
+    var best = -1e9, bestA = -Math.PI / 2;
+    for (var i = 0; i < 24; i++) {
+      var a = -Math.PI + (i / 24) * Math.PI * 2;
+      var d = freeDist(b.x, b.y, a, 90);
+      var score = d + (Math.sin(a) < -0.2 ? 18 : 0);   // prefer upward when it is open
+      if (score > best) { best = score; bestA = a; }
+    }
+    var sp = Math.max(BASE_SPEED, Math.hypot(b.vx, b.vy)) * 1.08;
+    b.vx = Math.cos(bestA) * sp;
+    b.vy = Math.sin(bestA) * sp;
+    b.stuck = 0; b.hx = b.x; b.hy = b.y; b.ht = 0;
+    b.bb = null;
+    burst(b.x, b.y, "#ffffff", 5);
+    sfxWall();
   }
 
   function collideBricks(b) {
@@ -599,11 +645,45 @@
         S.balls.splice(k, 1);
         continue;
       }
-      // a ball grinding in a corner gets nudged so it never stalls
-      if (Math.abs(b.vy) < 40 && Math.abs(b.vx) > 40) {
-        b.still += dt;
-        if (b.still > 0.6) { b.vy += (Math.random() < 0.5 ? -90 : 90); b.still = 0; }
-      } else b.still = 0;
+      // keep the speed honest: a ball can lose pace to repeated edge hits
+      var spd = Math.hypot(b.vx, b.vy);
+      if (spd > 1 && spd < BASE_SPEED * 0.8) {
+        var boost = BASE_SPEED / spd;
+        b.vx *= boost; b.vy *= boost;
+      }
+      // wedged in a pocket? a ball that stays inside a small box for over a
+      // second is confined, however much it bounces, so give it a way out
+      if (!b.bb) b.bb = { minX: b.x, maxX: b.x, minY: b.y, maxY: b.y, t: 0 };
+      if (b.x < b.bb.minX) b.bb.minX = b.x;
+      if (b.x > b.bb.maxX) b.bb.maxX = b.x;
+      if (b.y < b.bb.minY) b.bb.minY = b.y;
+      if (b.y > b.bb.maxY) b.bb.maxY = b.y;
+      b.bb.t += dt;
+      if (b.bb.t > 1.1) {
+        var bw = b.bb.maxX - b.bb.minX, bh = b.bb.maxY - b.bb.minY;
+        if (bw < 36 && bh < 36) escapeBall(b);
+        b.bb = { minX: b.x, maxX: b.x, minY: b.y, maxY: b.y, t: 0 };
+      }
+    }
+
+    for (var pi = S.pickups.length - 1; pi >= 0; pi--) {
+      var pu = S.pickups[pi];
+      pu.y += pu.vy * dt;
+      var hitPaddle = pu.y + pu.r > PADDLE_Y && pu.y - pu.r < PADDLE_Y + PADDLE_H &&
+                      pu.x > S.paddleX - pu.r && pu.x < S.paddleX + PADDLE_W + pu.r;
+      if (hitPaddle) {
+        if (pu.type === "plus") {
+          for (var q = 0; q < 3; q++) releaseBall("#ffffff", pu.x, pu.y);
+          burst(pu.x, pu.y, pu.color, 10);
+          sfxLevel();
+        } else {
+          if (S.balls.length > 1) { S.balls.pop(); burst(pu.x, pu.y, pu.color, 10); }
+          sfxLife();
+        }
+        S.pickups.splice(pi, 1);
+        continue;
+      }
+      if (pu.y - pu.r > H + 10) S.pickups.splice(pi, 1);
     }
 
     if (S.balls.length === 0) loseLife();
@@ -738,6 +818,18 @@
     }
     ctx.globalAlpha = 1;
 
+    for (var pk = 0; pk < S.pickups.length; pk++) {
+      var pu2 = S.pickups[pk];
+      ctx.save();
+      ctx.beginPath(); ctx.arc(pu2.x, pu2.y, pu2.r, 0, Math.PI * 2);
+      ctx.fillStyle = pu2.color; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = "rgba(0,0,0,.35)"; ctx.stroke();
+      ctx.fillStyle = "#1b1b1b";
+      ctx.font = "700 11px -apple-system,system-ui,sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(pu2.type === "plus" ? "+3" : "\u2212", pu2.x, pu2.y + 0.5);
+      ctx.restore();
+    }
     for (var k = 0; k < S.balls.length; k++) drawBall(S.balls[k]);
     ctx.restore();
 
@@ -770,7 +862,7 @@
   function primary(e) {
     unlockAudio();
     if (S.mode === "ready") { launch(); return; }
-    if (S.mode === "gameover") { S.score = 0; S.lives = 3; S.level = 0; buildLevel(0); return; }
+    if (S.mode === "gameover") { S.score = 0; S.lives = 10; S.level = 0; buildLevel(0); return; }
     if (S.mode === "paused") { S.mode = "playing"; return; }
   }
 
